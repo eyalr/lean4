@@ -10,6 +10,7 @@ Author: Leonardo de Moura
 #include <climits>
 #include <cstdlib>
 #include "runtime/interrupt.h"
+#include "runtime/thread.h"
 #include "runtime/sstream.h"
 #include "runtime/flet.h"
 #include "util/lbool.h"
@@ -174,15 +175,55 @@ static bool is_eager_reduce(expr const & e) {
     return is_const(get_app_fn(e), *g_eager_reduce) && get_app_num_args(e) == 2;
 }
 
-// Only used for a full batch. The result for the whole application is
-// cached by infer_type_core, as is the type of the prefix before the batch.
-expr type_checker::check_app_batch(app_batch const & apps) {
-    expr type = infer_type_core(app_fn(*apps.back()), false);
+namespace {
+constexpr unsigned min_batch = 16;
+constexpr unsigned max_batch = 32;
+
+// Lazily plan the leading telescope of a declaration, before substituting
+// universe parameters. Retain no references to imported or local expressions.
+// A collision only chooses a different checking strategy. Never use a hint
+// as evidence for the shape or validity of the actual function type.
+unsigned batch_arity(expr const & type) {
+    struct hint { unsigned fingerprint; unsigned arity; };
+    static LEAN_THREAD_LOCAL hint cache[64] = {};
+    unsigned key = hash(type);
+    hint & slot = cache[key % 64];
+    if (slot.fingerprint != key || !slot.arity) {
+        expr const * t = &type;
+        unsigned n = 0;
+        bool dependent = false;
+        while (n < max_batch && is_pi(*t)) {
+            dependent |= has_loose_bvars(binding_domain(*t));
+            t = &binding_body(*t);
+            ++n;
+        }
+        // Reserve zero for an empty slot. One never qualifies for batching.
+        slot = {key, dependent && n >= min_batch ? n : 1u};
+    }
+    return slot.arity;
+}
+}
+
+optional<expr> type_checker::try_check_app_batch(expr const & e) {
+    expr const * apps[max_batch];
+    expr const * head = &e;
+    unsigned n = 0;
+    do {
+        apps[n++] = head;
+        head = &app_fn(*head);
+    } while (n < max_batch && is_app(*head) && is_likely_unshared(*head));
+    if (n < min_batch || !is_constant(*head))
+        return {};
+    auto info = env().find(const_name(*head));
+    if (!info || n > batch_arity(info->get_type()))
+        return {};
+
+    expr type = infer_type_core(*head, false);
     buffer<expr> pending;
     auto instantiate_pending = [&](expr const & t) -> expr {
         return pending.empty() ? t : instantiate_rev(t, pending);
     };
-    for (size_t i = apps.size(); i > 0; --i) {
+    for (size_t i = n; i > 0; --i) {
         expr const & app = *apps[i - 1];
         if (!is_pi(type)) {
             type = ensure_pi_core(instantiate_pending(type), app);
@@ -201,22 +242,18 @@ expr type_checker::check_app_batch(app_batch const & apps) {
         pending.push_back(arg);
         type = binding_body(type);
     }
-    return instantiate_pending(type);
+    return some_expr(instantiate_pending(type));
 }
 
 expr type_checker::infer_app(expr const & e, bool infer_only) {
     if (!infer_only) {
-        // Keep the ordinary path for short applications and cache shared prefixes.
-        app_batch apps;
-        apps[0] = &e;
-        size_t n = 1;
-        while (n < apps.size()) {
-            expr const & f = app_fn(*apps[n - 1]);
-            if (!is_app(f) || !is_likely_unshared(f)) break;
-            apps[n++] = &f;
+        // Expr.Data.approxDepth is an upper bound on short application
+        // spines. Keep their ordinary path free of declaration lookups.
+        if (((get_data(e) >> 32) & 255) >= min_batch && is_app(app_fn(e)) &&
+            is_likely_unshared(app_fn(e))) {
+            if (auto result = try_check_app_batch(e))
+                return *result;
         }
-        if (n == apps.size())
-            return check_app_batch(apps);
 
         expr f_type = ensure_pi_core(infer_type_core(app_fn(e), infer_only), e);
         expr a_type = infer_type_core(app_arg(e), infer_only);

@@ -5,7 +5,6 @@ Released under Apache 2.0 license as described in the file LICENSE.
 Author: Leonardo de Moura
 */
 #pragma once
-#include <array>
 #include <unordered_set>
 #include <memory>
 #include <utility>
@@ -80,8 +79,7 @@ private:
     expr infer_constant(expr const & e, bool infer_only);
     expr infer_lambda(expr const & e, bool infer_only);
     expr infer_pi(expr const & e, bool infer_only);
-    using app_batch = std::array<expr const *, 8>;
-    expr check_app_batch(app_batch const & apps);
+    optional<expr> try_check_app_batch(expr const & e);
     expr infer_app(expr const & e, bool infer_only);
     expr infer_proj(expr const & e, bool infer_only);
     expr infer_let(expr const & e, bool infer_only);
