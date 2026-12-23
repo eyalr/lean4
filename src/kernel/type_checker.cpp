@@ -176,19 +176,42 @@ static bool is_eager_reduce(expr const & e) {
 
 expr type_checker::infer_app(expr const & e, bool infer_only) {
     if (!infer_only) {
-        expr f_type = ensure_pi_core(infer_type_core(app_fn(e), infer_only), e);
-        expr a_type = infer_type_core(app_arg(e), infer_only);
-        expr d_type = binding_domain(f_type);
-        if (is_eager_reduce(app_arg(e))) {
-            // If argument is of the form `eagerReduce`, set m_eager_reduction mode
-            flet<bool> scope(m_eager_reduce, true);
-            if (!is_def_eq(a_type, d_type)) {
-                throw app_type_mismatch_exception(env(), m_lctx, e, f_type, a_type);
-            }
-        } else if (!is_def_eq(a_type, d_type)) {
-            throw app_type_mismatch_exception(env(), m_lctx, e, f_type, a_type);
+        // Check a bounded run of applications together. Stop at shared prefixes
+        // so their checked types can still be cached and reused.
+        constexpr size_t limit = 8;
+        expr const * apps[limit] = {&e};
+        size_t n = 1;
+        while (n < limit) {
+            expr const & f = app_fn(*apps[n-1]);
+            if (!is_app(f) || !is_likely_unshared(f)) break;
+            apps[n++] = &f;
         }
-        return instantiate(binding_body(f_type), app_arg(e));
+
+        expr type = infer_type_core(app_fn(*apps[n-1]), false);
+        buffer<expr, limit> pending;
+        auto flush = [&](expr const & t) -> expr {
+            return pending.empty() ? t : instantiate_rev(t, pending.size(), pending.data());
+        };
+        while (n > 0) {
+            expr const & app = *apps[--n];
+            if (!is_pi(type)) {
+                type = ensure_pi_core(flush(type), app);
+                pending.clear();
+            }
+            expr const & arg = app_arg(app);
+            expr arg_type = infer_type_core(arg, false);
+            // All checked arguments are closed. Substitute them simultaneously
+            // into just this domain, leaving the remaining binders untouched.
+            expr domain = flush(binding_domain(type));
+            {
+                flet<bool> scope(m_eager_reduce, m_eager_reduce || is_eager_reduce(arg));
+                if (!is_def_eq(arg_type, domain))
+                    throw app_type_mismatch_exception(env(), m_lctx, app, flush(type), arg_type);
+            }
+            pending.push_back(arg);
+            type = binding_body(type);
+        }
+        return flush(type);
     } else {
         buffer<expr> args;
         expr const & f = get_app_args(e, args);
