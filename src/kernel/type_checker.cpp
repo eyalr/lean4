@@ -864,14 +864,18 @@ lbool type_checker::quick_is_def_eq_core(expr const & t, expr const & s) {
 
 /** \brief Return true if arguments of \c t are definitionally equal to arguments of \c s.
     This method is used to implement an optimization in the method \c is_def_eq. */
-bool type_checker::is_def_eq_args(expr t, expr s) {
-    while (is_app(t) && is_app(s)) {
-        if (!is_def_eq(app_arg(t), app_arg(s)))
+bool type_checker::is_def_eq_args(expr const & t, expr const & s) {
+    expr const * lhs = &t;
+    expr const * rhs = &s;
+    while (is_app(*lhs) && is_app(*rhs)) {
+        if (is_eqp(*lhs, *rhs))
+            return true;
+        if (!is_def_eq(app_arg(*lhs), app_arg(*rhs)))
             return false;
-        t = app_fn(t);
-        s = app_fn(s);
+        lhs = &app_fn(*lhs);
+        rhs = &app_fn(*rhs);
     }
-    return !is_app(t) && !is_app(s);
+    return !is_app(*lhs) && !is_app(*rhs);
 }
 
 /** \brief Partial applications of recursors of k-like and structure types may progress
@@ -961,22 +965,27 @@ bool type_checker::try_eta_struct_core(expr const & t_, expr const & s_) {
     \c a_i and \c b_i are also definitionally equal for every 1 <= i <= n.
     Return false otherwise. */
 bool type_checker::is_def_eq_app(expr const & t, expr const & s) {
-    if (is_app(t) && is_app(s)) {
-        buffer<expr> t_args;
-        buffer<expr> s_args;
-        expr t_fn = get_app_args(t, t_args);
-        expr s_fn = get_app_args(s, s_args);
-        if (is_def_eq(t_fn, s_fn) && t_args.size() == s_args.size()) {
-            size_t i = 0;
-            for (; i < t_args.size(); i++) {
-                if (!is_def_eq(t_args[i], s_args[i]))
-                    break;
-            }
-            if (i == t_args.size())
-                return true;
-        }
+    if (!is_app(t) || !is_app(s))
+        return false;
+    // The roots keep both spines alive. Borrow the unmatched arguments and
+    // compare them from left to right, stopping the traversal at a shared prefix.
+    buffer<expr const *> t_args;
+    buffer<expr const *> s_args;
+    expr const * lhs = &t;
+    expr const * rhs = &s;
+    while (is_app(*lhs) && is_app(*rhs) && !is_eqp(*lhs, *rhs)) {
+        t_args.push_back(&app_arg(*lhs));
+        s_args.push_back(&app_arg(*rhs));
+        lhs = &app_fn(*lhs);
+        rhs = &app_fn(*rhs);
     }
-    return false;
+    if (!is_eqp(*lhs, *rhs) && (is_app(*lhs) || is_app(*rhs) || !is_def_eq(*lhs, *rhs)))
+        return false;
+    for (size_t i = t_args.size(); i > 0; --i) {
+        if (!is_def_eq(*t_args[i-1], *s_args[i-1]))
+            return false;
+    }
+    return true;
 }
 
 /** \brief Return true if \c t and \c s are definitionally equal due to proof irrelevant.
