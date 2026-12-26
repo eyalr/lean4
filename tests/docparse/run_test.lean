@@ -757,7 +757,14 @@ def coverage : IO UInt32 := do
       IO.println s!"  {k}"
   return if failed then 1 else 0
 
-def main : List String → IO UInt32
+private def aggregateCase : String → Option (IO UInt32)
+  | "coverage" => some coverage
+  | "format" => some formatRoundTrip
+  | "nodeinfo" => some nodeInfo
+  | "blankPara" => some blankParagraphs
+  | _ => none
+
+private def runOne : List String → IO UInt32
   | [inputFile] => do
     let inputFile : System.FilePath := inputFile
     if inputFile.isAbsolute then
@@ -769,16 +776,10 @@ def main : List String → IO UInt32
     let [file] := inputFile.components
       | IO.eprintln "Expected file in current directory"
         return 4
-    let kind := file.takeWhile (· != '_')
-    if kind == "coverage" then
-      return (← coverage)
-    if kind == "format" then
-      return (← formatRoundTrip)
-    if kind == "nodeinfo" then
-      return (← nodeInfo)
-    if kind == "blankPara" then
-      return (← blankParagraphs)
-    let some (p, validate) := testConfigs.lookup kind.copy
+    let kind := (file.takeWhile (· != '_')).copy
+    if let some run := aggregateCase kind then
+      return (← run)
+    let some (p, validate) := testConfigs.lookup kind
       | IO.eprintln s!"Not found in test configs: {kind}"
         return 5
     IO.println <| ← test p (← IO.FS.readFile inputFile) validate
@@ -786,3 +787,45 @@ def main : List String → IO UInt32
   | args => do
     IO.eprintln s!"Expected precisely one argument, got {args}"
     return 1
+
+/-- A batch contains parser fixtures from the current test directory. -/
+private def isBatchFile (file : String) : Bool :=
+  let kind := (file.takeWhile (· != '_')).copy
+  file.endsWith ".txt" && (file.front.isAlphanum || file.front == '_') &&
+    file.toList.all (fun c => c.isAlphanum || c == '_' || c == '.' || c == '-') &&
+    ((aggregateCase kind).isSome || (testConfigs.lookup kind).isSome)
+
+/-- Capture each case in an existing empty directory owned by the test runner. -/
+private def runBatch (dir : System.FilePath) (files : List String) : IO UInt32 := do
+  unless dir.isAbsolute do
+    throw <| IO.userError "Expected an absolute batch output directory"
+  unless (← dir.symlinkMetadata).type == .dir && (← dir.readDir).isEmpty do
+    throw <| IO.userError "Expected an empty batch output directory"
+  if files.isEmpty then
+    throw <| IO.userError "Expected at least one batch input"
+
+  -- Validate the complete input list before creating any output.
+  let mut seen : Std.HashSet String := {}
+  for file in files do
+    unless isBatchFile file && !seen.contains file do
+      throw <| IO.userError s!"Invalid or duplicate batch input: {file}"
+    let path : System.FilePath := file
+    unless (← path.symlinkMetadata).type == .file do
+      throw <| IO.userError s!"Expected a regular batch input: {file}"
+    seen := seen.insert file
+
+  for file in files do
+    let status ← IO.FS.withFile (dir / (file ++ ".out.produced")) .writeNew fun handle => do
+      let stream := IO.FS.Stream.ofHandle handle
+      let status ← IO.withStdout stream <| IO.withStderr stream <| runOne [file]
+      handle.flush
+      pure status
+    -- CTest checks this status for each case after the batch finishes.
+    IO.FS.withFile (dir / (file ++ ".exit")) .writeNew fun handle => do
+      handle.putStrLn (toString status)
+      handle.flush
+  return 0
+
+def main : List String → IO UInt32
+  | "--batch" :: dir :: files => runBatch dir files
+  | args => runOne args

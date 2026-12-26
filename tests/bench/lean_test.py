@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import resource
 import subprocess
 import sys
@@ -16,6 +17,7 @@ DRIVERS = {
     "docparse": "LEAN_TEST_DOCPARSE_DRIVER",
     "server_interactive": "LEAN_TEST_SERVER_DRIVER",
 }
+DOCPARSE_BATCH = "LEAN_TEST_DOCPARSE_BATCH"
 
 
 def parse_args():
@@ -28,6 +30,9 @@ def parse_args():
     parser.add_argument("--list", action="store_true", help="list matching test names")
     parser.add_argument("--junit", type=Path, help="write CTest JUnit XML to this path")
     parser.add_argument("--stock", action="store_true", help="use the stock test commands")
+    parser.add_argument(
+        "--batch-docparse", action="store_true", help="prepare docparse results in one Lean process"
+    )
     parser.add_argument("--fail-fast", action="store_true", help="stop scheduling tests on first failure")
     parser.add_argument("--metrics", type=Path, help="write wall time, CPU time, and peak child RSS as JSON")
     args = parser.parse_args()
@@ -40,6 +45,39 @@ def parse_args():
 
 def belongs_to(test, suite):
     return test.startswith(f"{suite}/")
+
+
+def docparse_batch_files(tests, names, disabled):
+    files = []
+    for name in names:
+        if not belongs_to(name, "docparse"):
+            continue
+        filename = name.partition("/")[2]
+        path = tests / filename
+        if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*\.txt", filename) or not path.is_file() or path.is_symlink():
+            print(f"lean_test: {name!r} cannot be batched; running docparse tests individually", file=sys.stderr)
+            return []
+        if name not in disabled:
+            files.append(filename)
+    return list(dict.fromkeys(files))
+
+
+def build_docparse_batch(docparse, stage, directory, files, env):
+    lean = stage / "bin" / "lean"
+    if not lean.is_file() or not os.access(lean, os.X_OK):
+        raise ValueError(f"Lean executable unavailable: {lean}")
+    output = directory / "docparse-results"
+    output.mkdir(mode=0o700)
+    subprocess.run(
+        [
+            "bash", "-ec", 'source ../util.sh; "$1" "${LEAN_LINTER_ARGS[@]}" --run run_test.lean --batch "${@:2}"',
+            "docparse-batch", str(lean), str(output), *files,
+        ],
+        cwd=docparse,
+        check=True,
+        env={**env, "ASAN_OPTIONS": "detect_leaks=0"},
+    )
+    return output
 
 
 def run(args):
@@ -56,7 +94,8 @@ def run(args):
     if search is not None:
         discover.extend(("-R", search))
     listing = subprocess.run(discover, check=True, stdout=subprocess.PIPE, text=True)
-    names = [test["name"] for test in json.loads(listing.stdout)["tests"]]
+    discovered = json.loads(listing.stdout)["tests"]
+    names = [test["name"] for test in discovered]
     if intersect:
         names = [name for name in names if any(belongs_to(name, suite) for suite in suites)]
 
@@ -85,26 +124,43 @@ def run(args):
         command.extend(("--output-junit", str(args.junit.resolve())))
 
     env = os.environ.copy()
+    env.pop(DOCPARSE_BATCH, None)
+    builder = Path(__file__).resolve().with_name("build_test_driver.sh")
+    tests = builder.parent.parent
+    batch_requested = args.batch_docparse and not args.stock
+    batch_files = []
+    if batch_requested:
+        disabled = {
+            test["name"]
+            for test in discovered
+            if any(p["name"] == "DISABLED" and p["value"] for p in test.get("properties", []))
+        }
+        batch_files = docparse_batch_files(tests / "docparse", names, disabled)
     needed = []
     for suite, variable in DRIVERS.items():
         env.pop(variable, None)
+        if suite == "docparse" and batch_requested:
+            continue
         if not args.stock and any(belongs_to(name, suite) for name in names):
             needed.append((suite, variable))
-    if not needed and not intersect:
+    if not needed and not intersect and not batch_files:
         return subprocess.run(command, env=env).returncode
 
-    builder = Path(__file__).resolve().with_name("build_test_driver.sh")
-    with tempfile.TemporaryDirectory(prefix="lean-test-drivers-") as directory:
+    with tempfile.TemporaryDirectory(prefix="lean-test-") as directory_name:
+        directory = Path(directory_name)
         if intersect:
-            selection = Path(directory) / "ctest-selection.txt"
+            selection = directory / "ctest-selection.txt"
             selection.write_text("\n".join(names) + "\n")
             command.extend(("--tests-from-file", str(selection)))
         for suite, variable in needed:
-            output = Path(directory) / f"{suite}_driver"
+            output = directory / f"{suite}_driver"
             subprocess.run(["bash", str(builder), suite, str(stage), str(output)], check=True, env=env)
             if not output.is_file():
                 raise ValueError(f"{builder.name} did not produce {output}")
             env[variable] = str(output)
+        if batch_files:
+            output = build_docparse_batch(tests / "docparse", stage, directory, batch_files, env)
+            env[DOCPARSE_BATCH] = str(output)
         return subprocess.run(command, env=env).returncode
 
 

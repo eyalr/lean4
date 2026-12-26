@@ -11,6 +11,7 @@ python3 tests/bench/lean_test.py "$stage" --list
 python3 tests/bench/lean_test.py "$stage" --suite server_interactive -R completion -j 4
 python3 tests/bench/lean_test.py "$stage" -j 4 --junit results/drivers.xml --metrics results/drivers.json
 python3 tests/bench/lean_test.py "$stage" -j 4 --stock --junit results/stock.xml --metrics results/stock.json
+python3 tests/bench/lean_test.py "$stage" --suite docparse --batch-docparse -j 4
 ```
 
 The default suite, `both`, selects the `docparse` and `server_interactive`
@@ -27,6 +28,22 @@ CTest handles test fixtures, timeouts, failure output, and JUnit reporting.
 may finish. Omit `-j` to let CTest choose its parallelism and use `--ctest`
 to select a specific executable.
 
+`--batch-docparse` runs the selected docparse cases in a single Lean process
+before CTest starts. The batch includes the `coverage`, `format`, `nodeinfo`,
+and `blankPara` cases, which read the parser registry and test inputs.
+CTest checks the saved output and exit status of each case and reports
+mismatches under the original test name. If any selected docparse name
+fails validation, all selected docparse cases use stock execution.
+`--stock` and `--list` skip batch preparation.
+
+Batch results live in a private temporary directory for one invocation.
+The batch cases share process state, so use `--stock` when investigating
+a failure that depends on isolation. A preparation failure prints diagnostics
+and stops the run before CTest reporting. CTest timeouts and `--fail-fast`
+apply to the later CTest phase. They cannot stop preparation after an
+individual case fails. CTest per-case timings show the reporting phase.
+Use `--metrics` for end-to-end timings.
+
 The optional metrics JSON includes elapsed wall time, child user and system
 CPU time, peak child RSS in KiB, and the exit code. Timing includes test
-discovery and driver compilation.
+discovery, driver compilation, and batch preparation.
