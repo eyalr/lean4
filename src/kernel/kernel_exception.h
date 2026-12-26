@@ -157,8 +157,8 @@ where `T` is the type of the lean objected represented by `A`.
 We use the constructor `Kernel.Exception.other <msg>` to handle C++ `exception` objects which
 are not `kernel_exception`.
 */
-template<typename A>
-object * catch_kernel_exceptions(std::function<A()> const & f) {
+template<typename A, typename F>
+object * catch_kernel_exceptions(F const & f) {
     try {
         A a = f();
         return mk_cnstr(1, a).steal();
