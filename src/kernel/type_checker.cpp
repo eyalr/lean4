@@ -205,28 +205,40 @@ expr type_checker::infer_app(expr const & e, bool infer_only) {
         f = &app_fn(*f);
     } while (is_app(*f) && (infer_only || is_likely_unshared(*f)));
 
-    expr f_type = infer_type_core(*f, infer_only);
-    // Keep the substitution pending while the codomain exposes another Pi.
-    buffer<expr> args;
-    while (!apps.empty()) {
-        expr const & app = *apps.back();
-        apps.pop_back();
-        if (!is_pi(f_type)) {
-            f_type = ensure_pi_core(instantiate_rev(f_type, args), infer_only ? e : app);
-            args.clear();
+    expr type = infer_type_core(*f, infer_only);
+    expr const * f_type = &type;
+    // Keep the type alive while walking its Pi bodies. The applications
+    // following the current one supply the arguments since the last reduction.
+    size_t end = apps.size();
+    for (size_t i = end; i > 0; --i) {
+        expr const & app = *apps[i - 1];
+        expr const * const * pending = apps.data() + i;
+        size_t n = end - i;
+        if (!is_pi(*f_type)) {
+            type = ensure_pi_core(instantiate_app_args(*f_type, n, pending), infer_only ? e : app);
+            f_type = &type;
+            end = i;
+            n = 0;
         }
-        expr const & arg = app_arg(app);
         if (!infer_only) {
+            expr const & arg = app_arg(app);
             expr a_type = infer_type_core(arg, false);
-            expr d_type = instantiate_rev(binding_domain(f_type), args);
+            expr const & domain = binding_domain(*f_type);
+            unsigned range = get_loose_bvar_range(domain);
+            expr const * borrowed = nullptr;
+            if (range == 0 || n == 0)
+                borrowed = &domain;
+            else if (range <= n && is_bvar(domain))
+                borrowed = &app_arg(*pending[range - 1]);
             flet<bool> scope(m_eager_reduce, m_eager_reduce || is_eager_reduce(arg));
-            if (!is_def_eq(a_type, d_type))
-                throw app_type_mismatch_exception(env(), m_lctx, app, instantiate_rev(f_type, args), a_type);
+            bool matches = borrowed ? is_def_eq(a_type, *borrowed)
+                : is_def_eq(a_type, instantiate_app_args(domain, n, pending));
+            if (!matches)
+                throw app_type_mismatch_exception(env(), m_lctx, app, instantiate_app_args(*f_type, n, pending), a_type);
         }
-        args.push_back(arg);
-        f_type = binding_body(f_type);
+        f_type = &binding_body(*f_type);
     }
-    return instantiate_rev(f_type, args);
+    return instantiate_app_args(*f_type, end, apps.data());
 }
 
 expr type_checker::infer_let(expr const & _e, bool infer_only) {

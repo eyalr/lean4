@@ -23,6 +23,10 @@ inline expr instantiate_rev(expr const & e, buffer<expr> const & s) {
     return instantiate_rev(e, s.size(), s.data());
 }
 
+/* Substitute app_arg(*apps[i]) for loose bound variable i. The application
+   spine supplies the arguments from right to left. */
+expr instantiate_app_args(expr const & e, size_t n, expr const * const * apps);
+
 expr apply_beta(expr const & f, size_t num_rev_args, expr const * rev_args, bool preserve_data = true, bool zeta = false);
 /* Reduce a lambda application if the body after matching arguments to binders has no
    loose bound variables or is a single bound variable. Reapply any extra arguments.

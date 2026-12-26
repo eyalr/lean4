@@ -123,6 +123,12 @@ expr instantiate_rev(expr const & a, size_t n, expr const * subst) {
     return instantiate_core<true>(a, n, [=](size_t i) -> expr const & { return subst[i]; });
 }
 
+expr instantiate_app_args(expr const & a, size_t n, expr const * const * apps) {
+    if (n == 0 || !has_loose_bvars(a))
+        return a;
+    return instantiate_core<false>(a, n, [=](size_t i) -> expr const & { return app_arg(*apps[i]); });
+}
+
 static object * lean_expr_instantiate_rev_core(object * a0, size_t n, object ** subst) {
     expr const & a = reinterpret_cast<expr const &>(a0);
     if (!has_loose_bvars(a)) {
