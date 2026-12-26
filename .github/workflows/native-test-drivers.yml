@@ -1,0 +1,84 @@
+name: Lean native test drivers
+on:
+  push:
+    branches: [bench/native-test-drivers]
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      MASTER: fab9f898ebb0c54c5a8db112db256899264ea05c
+      CANDIDATE: 775e7e71938ecc9219f217740f97fdf10166240f
+      JOBS: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.MASTER }}
+          persist-credentials: false
+      - name: Build pinned stage 1
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/lean-benchmark" "$RUNNER_TEMP/lean-worker"
+          git fetch --depth=1 origin "$CANDIDATE"
+          git show "$CANDIDATE:tests/bench/lean_test.py" > "$RUNNER_TEMP/stock.py"
+          sudo apt-get update -qq
+          sudo apt-get install -y libgmp-dev libuv1-dev libssl-dev pkg-config jq
+          cmake --preset release -DSTAGE1_LEAN_HEADER_SNAPSHOTS=OFF
+          cmake --build build/release --target stage1 --parallel "$JOBS" >"$RUNNER_TEMP/lean-benchmark/build.log" 2>&1 || {
+            tail -100 "$RUNNER_TEMP/lean-benchmark/build.log"
+            exit 1
+          }
+          cp tests/with_stage1_*_env.sh "$RUNNER_TEMP/"
+      - name: Compare complete runs
+        shell: bash
+        run: |
+          stage="$PWD/build/release/stage1"
+          results="$RUNNER_TEMP/lean-benchmark"
+          for label in stock native; do
+            git clean -ffdxq -- tests
+            cp "$RUNNER_TEMP"/with_stage1_*_env.sh tests/
+            rm -rf "$stage/Testing"
+            if [[ "$label" == stock ]]; then
+              cmd=(python3 "$RUNNER_TEMP/stock.py" "$stage" --stock)
+            else
+              git restore --source="$CANDIDATE" --staged --worktree -- tests
+              cmd=(python3 tests/bench/lean_test.py "$stage")
+              "${cmd[@]}" --suite both --list > "$results/selected.txt"
+              test "$(wc -l < "$results/selected.txt")" = 501
+            fi
+            "${cmd[@]}" --suite all -j4 --junit "$results/$label.xml" --metrics "$results/$label.json" >"$results/$label.log" 2>&1 || tail -30 "$results/$label.log"
+            cat "$results/$label.json"
+            test -s "$results/$label.xml"
+            find tests/docparse tests/server_interactive -name '*.out.produced' -type f -print0 | sort -z | xargs -0 sha256sum >"$results/$label.hashes"
+          done
+          cd "$results"
+          python3 - <<'PY'
+          from collections import Counter
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          for label in ('stock', 'native'):
+              root=ET.parse(label+'.xml').getroot()
+              cases=root.findall('.//testcase')
+              outcomes=Counter((c.get('name'), c.get('status'), tuple(k.tag for k in c if k.tag in {'failure','error','skipped'})) for c in cases)
+              print(label,root.attrib)
+              print('Nonpassing', [k for k in outcomes if k[1]!='run'][:20])
+              for suite in ('docparse','server_interactive'):
+                  group=[c for c in cases if c.get('name').startswith(suite+'/')]
+                  print(suite,len(group),sum(float(c.get('time')) for c in group))
+              if label=='stock':
+                  baseline=outcomes
+              else:
+                  print('Lost or changed',list((baseline-outcomes).items())[:20])
+                  print('Added or changed',list((outcomes-baseline).items())[:20])
+          a,b=[Path(label+'.hashes').read_text().splitlines() for label in ('stock','native')]
+          print('Hash counts',len(a),len(b),'Mismatches',len(set(a)-set(b)), list(set(a)-set(b))[:10])
+          assert len(cases)==5361 and outcomes==baseline
+          assert len(a)==501 and a==b
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-test-driver-comparison
+          path: ${{ runner.temp }}/lean-benchmark/
