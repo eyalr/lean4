@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   benchmark:
-    if: github.event.head_commit.message != 'ci: summarize archived Lean benchmark results'
+    if: github.event.head_commit.message != 'summarize-lean-results'
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
@@ -65,7 +65,7 @@ jobs:
           path: ${{ runner.temp }}/lean-benchmark/
 
   summarize:
-    if: github.event.head_commit.message == 'ci: summarize archived Lean benchmark results'
+    if: github.event.head_commit.message == 'summarize-lean-results'
     runs-on: ubuntu-24.04
     permissions:
       actions: read
