@@ -1,0 +1,32 @@
+# Lean test runner
+
+Run from a Lean checkout with a configured and built stage directory. Use
+Python 3 and CTest 3.21 or newer. Combining `-R` with a suite selection other
+than `all` requires CTest 3.29 or newer.
+
+```sh
+stage=build/release/stage1
+
+python3 tests/bench/lean_test.py "$stage" --list
+python3 tests/bench/lean_test.py "$stage" --suite server_interactive -R completion -j 4
+python3 tests/bench/lean_test.py "$stage" -j 4 --junit results/drivers.xml --metrics results/drivers.json
+python3 tests/bench/lean_test.py "$stage" -j 4 --stock --junit results/stock.xml --metrics results/stock.json
+```
+
+The default suite, `both`, selects the `docparse` and `server_interactive`
+piles. Use either pile name to select it individually or use `--suite all`
+for the full CTest suite. `-R` narrows the selection by CTest test name.
+`--list` prints matching names and skips driver compilation.
+
+The runner calls `tests/bench/build_test_driver.sh` once for each needed driver
+and stores the executables in a temporary directory for the run. CTest tests
+receive the executable paths through `LEAN_TEST_DOCPARSE_DRIVER` and
+`LEAN_TEST_SERVER_DRIVER`. Use `--stock` to run with both paths unset.
+CTest handles test fixtures, timeouts, failure output, and JUnit reporting.
+`--fail-fast` stops scheduling after the first failure. Tests already running
+may finish. Omit `-j` to let CTest choose its parallelism and use `--ctest`
+to select a specific executable.
+
+The optional metrics JSON includes elapsed wall time, child user and system
+CPU time, peak child RSS in KiB, and the exit code. Timing includes test
+discovery and driver compilation.

@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Run Lean tests through CTest with optional prebuilt test drivers."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import resource
+import subprocess
+import sys
+import tempfile
+import time
+
+
+DRIVERS = {
+    "docparse": "LEAN_TEST_DOCPARSE_DRIVER",
+    "server_interactive": "LEAN_TEST_SERVER_DRIVER",
+}
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage", type=Path, help="configured Lean stage build directory")
+    parser.add_argument("--suite", choices=(*DRIVERS, "both", "all"), default="both")
+    parser.add_argument("-R", "--regex", help="CTest test-name regular expression")
+    parser.add_argument("-j", "--jobs", type=int, help="number of parallel CTest jobs")
+    parser.add_argument("--ctest", default="ctest", help="CTest executable")
+    parser.add_argument("--list", action="store_true", help="list matching test names")
+    parser.add_argument("--junit", type=Path, help="write CTest JUnit XML to this path")
+    parser.add_argument("--stock", action="store_true", help="use the stock test commands")
+    parser.add_argument("--fail-fast", action="store_true", help="stop scheduling tests on first failure")
+    parser.add_argument("--metrics", type=Path, help="write wall time, CPU time, and peak child RSS as JSON")
+    args = parser.parse_args()
+    if args.jobs is not None and args.jobs < 1:
+        parser.error("--jobs must be at least 1")
+    if args.junit and args.metrics and args.junit.resolve() == args.metrics.resolve():
+        parser.error("--junit and --metrics must use different paths")
+    return args
+
+
+def belongs_to(test, suite):
+    return test.startswith(f"{suite}/")
+
+
+def run(args):
+    stage = args.stage.resolve()
+    if not (stage / "CTestTestfile.cmake").is_file():
+        raise ValueError(f"missing CTestTestfile.cmake in {stage}")
+    ctest = [args.ctest, "--test-dir", str(stage)]
+    suites = tuple(DRIVERS) if args.suite in ("both", "all") else (args.suite,)
+    suite_regex = "^(" + "|".join(suites) + ")/"
+    search = args.regex if args.regex is not None else (suite_regex if args.suite != "all" else None)
+    intersect = args.suite != "all" and args.regex is not None
+
+    discover = [*ctest, "--show-only=json-v1"]
+    if search is not None:
+        discover.extend(("-R", search))
+    listing = subprocess.run(discover, check=True, stdout=subprocess.PIPE, text=True)
+    names = [test["name"] for test in json.loads(listing.stdout)["tests"]]
+    if intersect:
+        names = [name for name in names if any(belongs_to(name, suite) for suite in suites)]
+
+    if args.list:
+        for name in names:
+            print(name)
+        return 0
+    if not names:
+        raise ValueError("no CTest tests match the selection")
+    if intersect:
+        help_text = subprocess.run(
+            [args.ctest, "--help"], check=True, stdout=subprocess.PIPE, text=True
+        ).stdout
+        if "--tests-from-file" not in help_text:
+            raise ValueError("combining --regex with this suite requires CTest 3.29 or newer")
+
+    command = [*ctest, "--output-on-failure", "--no-tests=error"]
+    if search is not None and not intersect:
+        command.extend(("-R", search))
+    if args.jobs is not None:
+        command.extend(("--parallel", str(args.jobs)))
+    if args.fail_fast:
+        command.append("--stop-on-failure")
+    if args.junit:
+        args.junit.parent.mkdir(parents=True, exist_ok=True)
+        command.extend(("--output-junit", str(args.junit.resolve())))
+
+    env = os.environ.copy()
+    needed = []
+    for suite, variable in DRIVERS.items():
+        env.pop(variable, None)
+        if not args.stock and any(belongs_to(name, suite) for name in names):
+            needed.append((suite, variable))
+    if not needed and not intersect:
+        return subprocess.run(command, env=env).returncode
+
+    builder = Path(__file__).resolve().with_name("build_test_driver.sh")
+    with tempfile.TemporaryDirectory(prefix="lean-test-drivers-") as directory:
+        if intersect:
+            selection = Path(directory) / "ctest-selection.txt"
+            selection.write_text("\n".join(names) + "\n")
+            command.extend(("--tests-from-file", str(selection)))
+        for suite, variable in needed:
+            output = Path(directory) / f"{suite}_driver"
+            subprocess.run(["bash", str(builder), suite, str(stage), str(output)], check=True, env=env)
+            if not output.is_file():
+                raise ValueError(f"{builder.name} did not produce {output}")
+            env[variable] = str(output)
+        return subprocess.run(command, env=env).returncode
+
+
+def main():
+    args = parse_args()
+    start = time.monotonic()
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
+    status = 1
+    try:
+        status = run(args)
+    except subprocess.CalledProcessError as error:
+        status = error.returncode
+        print(f"lean_test: {error}", file=sys.stderr)
+    except (OSError, ValueError, KeyError) as error:
+        print(f"lean_test: {error}", file=sys.stderr)
+    except KeyboardInterrupt:
+        status = 130
+    if args.metrics:
+        after = resource.getrusage(resource.RUSAGE_CHILDREN)
+        metrics = {
+            "wall_seconds": time.monotonic() - start,
+            "user_cpu_seconds": after.ru_utime - before.ru_utime,
+            "system_cpu_seconds": after.ru_stime - before.ru_stime,
+            "max_child_rss_kib": after.ru_maxrss / 1024 if sys.platform == "darwin" else after.ru_maxrss,
+            "exit_code": status,
+        }
+        try:
+            args.metrics.parent.mkdir(parents=True, exist_ok=True)
+            args.metrics.write_text(json.dumps(metrics, indent=2) + "\n")
+        except OSError as error:
+            print(f"lean_test: {error}", file=sys.stderr)
+            return 1
+    return status if status >= 0 else 128 - status
+
+
+if __name__ == "__main__":
+    sys.exit(main())
