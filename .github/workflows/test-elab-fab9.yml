@@ -6,6 +6,7 @@ permissions:
   contents: read
 jobs:
   benchmark:
+    if: github.event.head_commit.message != 'ci: summarize archived Lean benchmark results'
     runs-on: ubuntu-24.04
     timeout-minutes: 355
     env:
@@ -62,3 +63,55 @@ jobs:
         with:
           name: lean-stage1-benchmark
           path: ${{ runner.temp }}/lean-benchmark/
+
+  summarize:
+    if: github.event.head_commit.message == 'ci: summarize archived Lean benchmark results'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: lean-stage1-benchmark
+          run-id: 51932253295
+          github-token: ${{ github.token }}
+      - name: Compare captured output and timings
+        run: |
+          python3 - <<'PY'
+          from collections import Counter, defaultdict
+          from pathlib import Path
+          import re
+          import xml.etree.ElementTree as ET
+          def normalize(text):
+              text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+              return "\n".join(line.rstrip() for line in text.splitlines() if not line.startswith("++ ")).strip()
+          for label in ("master", "shell", "experimental"):
+              log = Path(label+".log").read_text(errors="replace")
+              print(label, re.findall(r"Lean workers completed (\d+) invocations", log))
+              root=ET.parse(label+".xml").getroot()
+              print(root.attrib)
+              times=Counter()
+              outputs={}
+              outcomes=Counter()
+              for case in root.iter("testcase"):
+                  name=case.get("name")
+                  status=case.get("status")
+                  outcomes[name,status]+=1
+                  output=tuple(normalize(case.findtext(tag,"")) for tag in ("system-out","system-err"))
+                  outputs[name]=output
+                  times[name.removeprefix("tests/").partition("/")[0]]+=float(case.get("time","0"))
+                  if status!="run":
+                      print("Result",name,status)
+                      if label=="master":
+                          print("Diagnostic",repr(output)[-900:])
+              print("Times",times.most_common(12))
+              if label=="master":
+                  baseline=outputs
+                  expected=outcomes
+              else:
+                  print("Equal outcomes",outcomes==expected)
+                  diffs=[k for k in outputs if baseline.get(k)!=outputs[k]]
+                  print("Output differences",len(diffs),diffs[:15])
+                  for k in diffs[:3]:
+                      print("Example",k,repr(baseline.get(k))[:300],repr(outputs[k])[:300])
+          PY
