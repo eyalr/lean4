@@ -1,0 +1,64 @@
+name: Lean stage 1 test benchmark
+on:
+  push:
+    branches: [bench/test-elab-fab9]
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    env:
+      MASTER: fab9f898ebb0c54c5a8db112db256899264ea05c
+      SHELL_CHANGE: b5915b848846fcb0e9832e6b7043ead17469c03f
+      EXPERIMENT: 5d9014105002925a5f2691fa40b1e2d780c82d7f
+      JOBS: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.MASTER }}
+          persist-credentials: false
+      - name: Build pinned stage 1
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/lean-benchmark" "$RUNNER_TEMP/lean-worker"
+          git fetch --depth=1 origin "$SHELL_CHANGE" "$EXPERIMENT"
+          git archive "$EXPERIMENT" tests/bench/worker | tar -x -C "$RUNNER_TEMP/lean-worker" --strip-components=3
+          sudo apt-get update -qq
+          sudo apt-get install -y libgmp-dev libuv1-dev libssl-dev pkg-config jq
+          cmake --preset release -DSTAGE1_LEAN_HEADER_SNAPSHOTS=OFF
+          cmake --build build/release --target stage1 --parallel "$JOBS" >"$RUNNER_TEMP/lean-benchmark/build.log" 2>&1 || {
+            tail -100 "$RUNNER_TEMP/lean-benchmark/build.log"
+            exit 1
+          }
+          cp tests/with_stage1_*_env.sh "$RUNNER_TEMP/"
+      - name: Compare complete test inventories and outcomes
+        shell: bash
+        run: |
+          work="$RUNNER_TEMP/lean-benchmark"
+          bench="$RUNNER_TEMP/lean-worker/bench.py"
+          stage="$PWD/build/release/stage1"
+          status=0
+          run_benchmark() {
+            local revision="$1" label="$2"
+            shift 2
+            git clean -ffdxq -- tests
+            git restore --source="$revision" --staged --worktree -- tests
+            cp "$RUNNER_TEMP"/with_stage1_*_env.sh tests/
+            rm -rf "$stage/Testing"
+            if ! python3 "$bench" "$stage" "$label" "$JOBS" "$work" "$@"; then
+              status=1
+            fi
+            if [[ -f "$work/$label.json" ]]; then
+              cat "$work/$label.json"
+            fi
+          }
+          run_benchmark "$MASTER" master
+          run_benchmark "$SHELL_CHANGE" shell --reference "$work/master.xml"
+          run_benchmark "$EXPERIMENT" experimental --reference "$work/master.xml" --source "$PWD" --snapshots --workers "$JOBS"
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lean-stage1-benchmark
+          path: ${{ runner.temp }}/lean-benchmark/
