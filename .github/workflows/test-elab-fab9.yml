@@ -112,6 +112,13 @@ jobs:
                   print("Equal outcomes",outcomes==expected)
                   diffs=[k for k in outputs if baseline.get(k)!=outputs[k]]
                   print("Output differences",len(diffs),diffs[:15])
-                  for k in diffs[:3]:
+                  print("Breakdown",Counter(k.split("/")[0] for k in diffs))
+                  import difflib
+                  changes=Counter()
+                  for k in diffs:
+                      if k.startswith(("elab/","elab_fail/","elab_bench/","async/elab/")):
+                          changes.update(line[:140] for line in difflib.unified_diff(baseline[k][0].splitlines(),outputs[k][0].splitlines(),n=0) if line.startswith(("+","-")) and not line.startswith(("+++","---")))
+                  print("Details",changes.most_common(12))
+                  for k in [k for k in diffs if k.startswith("elab/")][:3]:
                       print("Example",k,repr(baseline.get(k))[:300],repr(outputs[k])[:300])
           PY
