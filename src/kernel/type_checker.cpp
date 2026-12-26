@@ -212,12 +212,18 @@ optional<expr> type_checker::try_check_app_batch(expr const & e) {
         apps[n++] = head;
         head = &app_fn(*head);
     } while (n < max_batch && is_app(*head) && is_likely_unshared(*head));
-    if (n < min_batch || !is_constant(*head))
+    if (n < min_batch)
         return {};
-    auto info = env().find(const_name(*head));
-    if (!info || n > batch_arity(info->get_type()))
+    if (is_constant(*head)) {
+        auto info = env().find(const_name(*head));
+        if (!info || n > batch_arity(info->get_type()))
+            return {};
+    } else if (n != max_batch || !is_app(*head)) {
         return {};
+    }
 
+    // Consume a full batch even when the spine continues. Check the
+    // remaining prefix through the ordinary path to retain its cache entry.
     expr type = infer_type_core(*head, false);
     buffer<expr> pending;
     auto instantiate_pending = [&](expr const & t) -> expr {
