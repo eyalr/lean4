@@ -7,9 +7,7 @@ maybe_use_lean_header_snapshot "$1"
 # compiler.postponeCompile for immediate trace output
 capture_only "$1" \
   lean --root=.. -DprintMessageEndPos=true "${LEAN_LINTER_ARGS[@]}" -DElab.inServer=true -Dcompiler.postponeCompile=false "${TEST_LEAN_ARGS[@]}" "$1"
-normalize_mvar_suffixes
-normalize_reference_urls
-normalize_measurements
+normalize_elab_output
 check_out_file
 check_exit_is_success
 

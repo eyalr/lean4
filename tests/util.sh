@@ -174,6 +174,7 @@ function source_init {
 function maybe_use_lean_header_snapshot {
   [[ "${LEAN_HEADER_SNAPSHOTS:-}" == 0 ]] && return
   [[ -z "${LEAN_HEADER_SNAPSHOTS:-}" && -z "${TEST_CTEST:-}" ]] && return
+  [[ -z "${LEAN_HEADER_SNAPSHOT_LEAN:-}" && -z "${LEAN_HEADER_SNAPSHOT_INIT:-}" ]] && return
   # File kinds that are not supported yet; we should add `module` snapshots when
   # we have ported a significant number of tests
   grep -qE '^(module|prelude)$' "$1" && return
@@ -202,20 +203,33 @@ function run_after {
   fi
 }
 
-# mvar suffixes like in `?m.123` are deterministic but prone to change on minor changes, so strip them
+# mvar suffixes like in `?m.123` are deterministic but prone to change on minor changes, so strip them.
+# Similarly, links to the language reference may vary by toolchain.
+# Sed on macOS does not support \w or \S.
+NORMALIZE_MVAR_SUFFIXES='s/(\?(\w|_\w+))\.[0-9]+/\1/g;'
+NORMALIZE_REFERENCE_URLS='s#https://lean-lang\.org/doc/reference/(v?[0-9.]+(-rc[0-9]+)?|latest)#REFERENCE#g;'
+NORMALIZE_MEASUREMENTS='s/^measurement: (\S+) \S+( \S+)?$/measurement: \1 .../;'
+
 function normalize_mvar_suffixes {
-  # Sed on macOS does not support \w.
-  perl -p -i -e 's/(\?(\w|_\w+))\.[0-9]+/\1/g' "$CAPTURED.out.produced"
+  perl -p -i -e "$NORMALIZE_MVAR_SUFFIXES" "$CAPTURED.out.produced"
 }
 
-# similarly, links to the language reference may have URL components depending on the toolchain, so normalize those
 function normalize_reference_urls {
-  perl -p -i -e 's#https://lean-lang\.org/doc/reference/(v?[0-9.]+(-rc[0-9]+)?|latest)#REFERENCE#g' "$CAPTURED.out.produced"
+  perl -p -i -e "$NORMALIZE_REFERENCE_URLS" "$CAPTURED.out.produced"
 }
 
 function normalize_measurements {
-  # Sed on macOS does not support \S.
-  perl -p -i -e 's/^measurement: (\S+) \S+( \S+)?$/measurement: \1 .../' "$CAPTURED.out.produced"
+  perl -p -i -e "$NORMALIZE_MEASUREMENTS" "$CAPTURED.out.produced"
+}
+
+function normalize_elab_output {
+  local output="$CAPTURED.out.produced"
+  [[ -f "$output" && ! -L "$output" && ! -s "$output" ]] && return
+  perl -p -i \
+    -e "$NORMALIZE_MVAR_SUFFIXES" \
+    -e "$NORMALIZE_REFERENCE_URLS" \
+    -e "$NORMALIZE_MEASUREMENTS" \
+    "$output"
 }
 
 function extract_measurements {
