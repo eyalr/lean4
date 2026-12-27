@@ -20,6 +20,11 @@ DRIVERS = {
 DOCPARSE_BATCH = "LEAN_TEST_DOCPARSE_BATCH"
 ELAB_SUITES = ("elab", "elab_bench", "elab_fail", "async/elab")
 INIT_SNAPSHOT = "LEAN_HEADER_SNAPSHOT_INIT"
+LEAN_SNAPSHOT = "LEAN_HEADER_SNAPSHOT_LEAN"
+SNAPSHOT_FILES = {
+    INIT_SNAPSHOT: "lean_header_init.snap",
+    LEAN_SNAPSHOT: "lean_header_lean.snap",
+}
 
 
 def parse_args():
@@ -36,6 +41,7 @@ def parse_args():
         "--batch-docparse", action="store_true", help="prepare docparse results in one Lean process"
     )
     parser.add_argument("--init-snapshot", action="store_true", help="prepare an Init header snapshot for elab")
+    parser.add_argument("--lean-snapshot", action="store_true", help="prepare an import Lean header snapshot for elab")
     parser.add_argument("--fail-fast", action="store_true", help="stop scheduling tests on first failure")
     parser.add_argument("--metrics", type=Path, help="write wall time, CPU time, and peak child RSS as JSON")
     args = parser.parse_args()
@@ -96,20 +102,54 @@ def cmake_manages_snapshots(stage, names):
     return False
 
 
-def build_init_snapshot(tests, stage, directory, env):
+def may_use_lean_header(test):
+    working_directory = next(
+        (prop["value"] for prop in test.get("properties", []) if prop["name"] == "WORKING_DIRECTORY"),
+        None,
+    )
+    filename = test["name"].rsplit("/", 1)[-1]
+    command = test.get("command")
+    if (
+        not isinstance(working_directory, str)
+        or not Path(working_directory).is_absolute()
+        or filename in {"", ".", ".."}
+        or not command
+        or len(command) < 2
+        or command[-1] != filename
+        or Path(command[-2]) != Path(working_directory) / "run_test.sh"
+    ):
+        return True
+    source = Path(working_directory) / filename
+    try:
+        if not source.is_file():
+            return True
+        with source.open("rb") as handle:
+            return handle.readline(len(b"import Lean\n")) in (b"import Lean\n", b"import Lean")
+    except OSError:
+        return True
+
+
+def build_header_snapshots(tests, stage, directory, env, requested):
     lean = stage / "bin" / "lean"
     if not lean.is_file() or not os.access(lean, os.X_OK):
         raise ValueError(f"Lean executable unavailable: {lean}")
-    output = directory / "lean_header_init.snap"
+    paths = {name: str(directory / SNAPSHOT_FILES[name]) for name in requested}
+    helper_flags = {
+        (INIT_SNAPSHOT,): ["--init-only"],
+        (LEAN_SNAPSHOT,): ["--lean-only"],
+    }.get(tuple(requested), [])
     subprocess.run(
-        ["bash", "-ec", "source ./util.sh; source ./build_lean_header_snapshots.sh --init-only"],
+        [
+            "bash", "-ec", 'source ./util.sh; source ./build_lean_header_snapshots.sh "$@"',
+            "lean-header-snapshots", *helper_flags,
+        ],
         cwd=tests,
         check=True,
-        env={**env, INIT_SNAPSHOT: str(output), "LEAN_HEADER_SNAPSHOT_BIN": str(lean), "LEAN_SYSROOT": str(stage)},
+        env={**env, **paths, "LEAN_HEADER_SNAPSHOT_BIN": str(lean), "LEAN_SYSROOT": str(stage)},
     )
-    if not output.is_file():
-        raise ValueError("snapshot builder did not produce an Init header snapshot")
-    return output
+    if not all(Path(path).is_file() for path in paths.values()):
+        raise ValueError("snapshot builder did not produce all requested header snapshots")
+    return paths
 
 
 def run(args):
@@ -164,8 +204,13 @@ def run(args):
     tests = builder.parent.parent
     batch_requested = args.batch_docparse and not args.stock
     batch_files = []
-    local_snapshot = False
-    if batch_requested or (args.init_snapshot and not args.stock):
+    requested_snapshots = [
+        variable
+        for selected, variable in ((args.init_snapshot, INIT_SNAPSHOT), (args.lean_snapshot, LEAN_SNAPSHOT))
+        if selected and not args.stock
+    ]
+    local_snapshots = []
+    if batch_requested or requested_snapshots:
         disabled = {
             test["name"]
             for test in discovered
@@ -173,12 +218,17 @@ def run(args):
         }
         if batch_requested:
             batch_files = docparse_batch_files(tests / "docparse", names, disabled)
-        if args.init_snapshot and not args.stock:
-            elab_selected = any(
-                name not in disabled and any(belongs_to(name, suite) for suite in ELAB_SUITES)
-                for name in names
-            )
-            local_snapshot = elab_selected and not cmake_manages_snapshots(stage, discovered_names)
+        if requested_snapshots:
+            elab_names = {
+                name for name in names
+                if name not in disabled and any(belongs_to(name, suite) for suite in ELAB_SUITES)
+            }
+            if elab_names and not cmake_manages_snapshots(stage, discovered_names):
+                local_snapshots = requested_snapshots
+                if LEAN_SNAPSHOT in local_snapshots and not any(
+                    may_use_lean_header(test) for test in discovered if test["name"] in elab_names
+                ):
+                    local_snapshots = [name for name in local_snapshots if name != LEAN_SNAPSHOT]
     needed = []
     for suite, variable in DRIVERS.items():
         env.pop(variable, None)
@@ -186,7 +236,7 @@ def run(args):
             continue
         if not args.stock and any(belongs_to(name, suite) for name in names):
             needed.append((suite, variable))
-    if not needed and not intersect and not batch_files and not local_snapshot:
+    if not needed and not intersect and not batch_files and not local_snapshots:
         return subprocess.run(command, env=env).returncode
 
     with tempfile.TemporaryDirectory(prefix="lean-test-") as directory_name:
@@ -204,8 +254,8 @@ def run(args):
         if batch_files:
             output = build_docparse_batch(tests / "docparse", stage, directory, batch_files, env)
             env[DOCPARSE_BATCH] = str(output)
-        if local_snapshot:
-            env[INIT_SNAPSHOT] = str(build_init_snapshot(tests, stage, directory, env))
+        if local_snapshots:
+            env.update(build_header_snapshots(tests, stage, directory, env, local_snapshots))
         return subprocess.run(command, env=env).returncode
 
 

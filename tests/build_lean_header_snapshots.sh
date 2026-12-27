@@ -5,6 +5,7 @@ lean_bin=${LEAN_HEADER_SNAPSHOT_BIN:-$(command -v lean)}
 case "${1:-}" in
   "") snapshots=("$LEAN_HEADER_SNAPSHOT_LEAN" "$LEAN_HEADER_SNAPSHOT_INIT") ;;
   --init-only) snapshots=("$LEAN_HEADER_SNAPSHOT_INIT") ;;
+  --lean-only) snapshots=("$LEAN_HEADER_SNAPSHOT_LEAN") ;;
   *) echo "Unknown snapshot option: $1" >&2; exit 2 ;;
 esac
 
@@ -22,4 +23,6 @@ done
 if [[ "${1:-}" != --init-only ]]; then
   echo 'import Lean' | "$lean_bin" --stdin --incr-header-save="$LEAN_HEADER_SNAPSHOT_LEAN" -DprintMessageEndPos=true "${LEAN_LINTER_ARGS[@]}" -DElab.inServer=true
 fi
-echo -n '' | "$lean_bin" --stdin --incr-header-save="$LEAN_HEADER_SNAPSHOT_INIT" -DprintMessageEndPos=true "${LEAN_LINTER_ARGS[@]}" -DElab.inServer=true
+if [[ "${1:-}" != --lean-only ]]; then
+  echo -n '' | "$lean_bin" --stdin --incr-header-save="$LEAN_HEADER_SNAPSHOT_INIT" -DprintMessageEndPos=true "${LEAN_LINTER_ARGS[@]}" -DElab.inServer=true
+fi
