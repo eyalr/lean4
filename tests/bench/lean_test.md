@@ -14,6 +14,8 @@ python3 tests/bench/lean_test.py "$stage" -j 4 --stock --junit results/stock.xml
 python3 tests/bench/lean_test.py "$stage" --suite docparse --batch-docparse -j 4
 python3 tests/bench/lean_test.py "$stage" --suite elab --init-snapshot -j 4
 python3 tests/bench/lean_test.py "$stage" --suite elab --lean-snapshot -j 4
+python3 tests/bench/lean_test.py "$stage" --suite elab --init-snapshot --lean-snapshot \
+  --snapshot-cache "$stage/test-header-cache" -j 4
 ```
 
 The default suite, `both`, selects the `docparse` and `server_interactive`
@@ -57,6 +59,25 @@ can reuse each header. To avoid unnecessary setup, the runner skips the
 are readable and differ from `import Lean`. Existing CMake snapshot fixtures,
 `--stock`, and `--list` skip runner-managed setup.
 
+`--snapshot-cache DIR` requires Linux and Python 3.9 or newer. It opts into
+reuse of runner-built header snapshots across invocations. Use a directory
+owned by your user with mode `0700`.
+The runner can create it if its parent exists. Treat its contents as trusted
+local build artifacts and keep them separate from shared or untrusted data.
+Each run still gets a private temporary directory. CMake-managed snapshots
+keep their existing lifecycle.
+
+The cache identifies the stage and records filesystem identities, sizes,
+and nanosecond modification and change timestamps for the compiler, helper
+scripts, shared libraries, and snapshot dependencies. It checks SHA-256
+digests of cached snapshot and dependency files before reuse. Missing, stale,
+or corrupt entries are rebuilt. Use a stable, fully built stage and avoid
+modifying it during a run. Custom Lean paths or sysroots, loader settings,
+and sanitizer overrides bypass persistence and build snapshots privately
+for that run. The runner reports cache setup and access errors. Delete the
+cache directory between runs to start fresh or reclaim its space.
+
 The optional metrics JSON includes elapsed wall time, child user and system
-CPU time, peak child RSS in KiB, and the exit code. Timing includes test
-discovery, driver compilation, batch preparation, and snapshot setup.
+CPU time, peak child RSS in KiB, and the exit code. Wall time includes test
+discovery, driver compilation, batch preparation, snapshot setup, and cache
+validation. Child CPU time excludes cache validation performed by the runner.

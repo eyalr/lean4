@@ -42,6 +42,7 @@ def parse_args():
     )
     parser.add_argument("--init-snapshot", action="store_true", help="prepare an Init header snapshot for elab")
     parser.add_argument("--lean-snapshot", action="store_true", help="prepare an import Lean header snapshot for elab")
+    parser.add_argument("--snapshot-cache", type=Path, metavar="DIR", help="reuse local header snapshots from DIR")
     parser.add_argument("--fail-fast", action="store_true", help="stop scheduling tests on first failure")
     parser.add_argument("--metrics", type=Path, help="write wall time, CPU time, and peak child RSS as JSON")
     args = parser.parse_args()
@@ -255,7 +256,21 @@ def run(args):
             output = build_docparse_batch(tests / "docparse", stage, directory, batch_files, env)
             env[DOCPARSE_BATCH] = str(output)
         if local_snapshots:
-            env.update(build_header_snapshots(tests, stage, directory, env, local_snapshots))
+            if args.snapshot_cache is None:
+                snapshots = build_header_snapshots(tests, stage, directory, env, local_snapshots)
+            else:
+                import snapshot_cache
+
+                snapshots = snapshot_cache.materialize(
+                    args.snapshot_cache,
+                    stage,
+                    tests,
+                    directory,
+                    env,
+                    local_snapshots,
+                    lambda target, requested: build_header_snapshots(tests, stage, target, env, requested),
+                )
+            env.update(snapshots)
         return subprocess.run(command, env=env).returncode
 
 
