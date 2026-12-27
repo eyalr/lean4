@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import re
 import resource
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -18,6 +20,8 @@ DRIVERS = {
     "server_interactive": "LEAN_TEST_SERVER_DRIVER",
 }
 DOCPARSE_BATCH = "LEAN_TEST_DOCPARSE_BATCH"
+WORKER_SUITES = ("elab", "elab_fail")
+WORKER_ENV = ("LEAN_TEST_WORKER_CLIENT", "LEAN_TEST_WORKER_FD", "LEAN_TEST_WORKER_LEAN")
 ELAB_SUITES = ("elab", "elab_bench", "elab_fail", "async/elab")
 INIT_SNAPSHOT = "LEAN_HEADER_SNAPSHOT_INIT"
 LEAN_SNAPSHOT = "LEAN_HEADER_SNAPSHOT_LEAN"
@@ -43,6 +47,7 @@ def parse_args():
     parser.add_argument("--init-snapshot", action="store_true", help="prepare an Init header snapshot for elab")
     parser.add_argument("--lean-snapshot", action="store_true", help="prepare an import Lean header snapshot for elab")
     parser.add_argument("--snapshot-cache", type=Path, metavar="DIR", help="reuse local header snapshots from DIR")
+    parser.add_argument("--workers", action="store_true", help="use a worker for eligible elab and elab_fail tests")
     parser.add_argument("--fail-fast", action="store_true", help="stop scheduling tests on first failure")
     parser.add_argument("--metrics", type=Path, help="write wall time, CPU time, and peak child RSS as JSON")
     args = parser.parse_args()
@@ -153,6 +158,54 @@ def build_header_snapshots(tests, stage, directory, env, requested):
     return paths
 
 
+def run_with_worker(command, tests, stage, directory, env):
+    if sys.platform != "linux":
+        raise ValueError("--workers requires Linux")
+    executable = directory / "lean_worker"
+    source = tests / "bench" / "lean_worker.c"
+    subprocess.run(["cc", "-O2", str(source), "-o", str(executable), "-ldl"], check=True, env=env)
+
+    server_socket, client_socket = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    log_path = directory / "lean_worker.log"
+    with server_socket, client_socket, log_path.open("wb") as log:
+        server_fd = server_socket.fileno()
+        client_fd = client_socket.fileno()
+        worker = subprocess.Popen(
+            [str(executable), "--serve-fd", str(server_fd), str(stage)],
+            env=env, pass_fds=(server_fd,), start_new_session=True, stderr=log,
+        )
+        server_socket.close()
+        try:
+            deadline = time.monotonic() + 300
+            while True:
+                output = log_path.read_text(errors="replace")
+                if worker.poll() is not None or time.monotonic() >= deadline:
+                    raise ValueError(f"Lean worker failed to start: {output.strip() or 'no readiness signal'}")
+                if "ready" in output.splitlines():
+                    break
+                time.sleep(0.025)
+            return subprocess.run(
+                command,
+                env={
+                    **env,
+                    "LEAN_TEST_WORKER_CLIENT": str(executable),
+                    "LEAN_TEST_WORKER_FD": str(client_fd),
+                    "LEAN_TEST_WORKER_LEAN": str(stage / "bin" / "lean"),
+                },
+                pass_fds=(client_fd,),
+            ).returncode
+        finally:
+            try:
+                os.killpg(worker.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                worker.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                os.killpg(worker.pid, signal.SIGKILL)
+                worker.wait()
+
+
 def run(args):
     stage = args.stage.resolve()
     if not (stage / "CTestTestfile.cmake").is_file():
@@ -200,7 +253,8 @@ def run(args):
         command.extend(("--output-junit", str(args.junit.resolve())))
 
     env = os.environ.copy()
-    env.pop(DOCPARSE_BATCH, None)
+    for variable in (DOCPARSE_BATCH, *WORKER_ENV):
+        env.pop(variable, None)
     builder = Path(__file__).resolve().with_name("build_test_driver.sh")
     tests = builder.parent.parent
     batch_requested = args.batch_docparse and not args.stock
@@ -211,12 +265,19 @@ def run(args):
         if selected and not args.stock
     ]
     local_snapshots = []
-    if batch_requested or requested_snapshots:
+    workers_requested = args.workers and not args.stock
+    use_worker = False
+    if batch_requested or requested_snapshots or workers_requested:
         disabled = {
             test["name"]
             for test in discovered
             if any(p["name"] == "DISABLED" and p["value"] for p in test.get("properties", []))
         }
+        if workers_requested:
+            use_worker = any(
+                name not in disabled and any(belongs_to(name, suite) for suite in WORKER_SUITES)
+                for name in names
+            )
         if batch_requested:
             batch_files = docparse_batch_files(tests / "docparse", names, disabled)
         if requested_snapshots:
@@ -237,7 +298,7 @@ def run(args):
             continue
         if not args.stock and any(belongs_to(name, suite) for name in names):
             needed.append((suite, variable))
-    if not needed and not intersect and not batch_files and not local_snapshots:
+    if not needed and not intersect and not batch_files and not local_snapshots and not use_worker:
         return subprocess.run(command, env=env).returncode
 
     with tempfile.TemporaryDirectory(prefix="lean-test-") as directory_name:
@@ -271,6 +332,8 @@ def run(args):
                     lambda target, requested: build_header_snapshots(tests, stage, target, env, requested),
                 )
             env.update(snapshots)
+        if use_worker:
+            return run_with_worker(command, tests, stage, directory, env)
         return subprocess.run(command, env=env).returncode
 
 

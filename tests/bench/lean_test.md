@@ -14,6 +14,7 @@ python3 tests/bench/lean_test.py "$stage" -j 4 --stock --junit results/stock.xml
 python3 tests/bench/lean_test.py "$stage" --suite docparse --batch-docparse -j 4
 python3 tests/bench/lean_test.py "$stage" --suite elab --init-snapshot -j 4
 python3 tests/bench/lean_test.py "$stage" --suite elab --lean-snapshot -j 4
+python3 tests/bench/lean_test.py "$stage" --suite elab --workers -j 4
 python3 tests/bench/lean_test.py "$stage" --suite elab --init-snapshot --lean-snapshot \
   --snapshot-cache "$stage/test-header-cache" -j 4
 ```
@@ -77,7 +78,24 @@ and sanitizer overrides bypass persistence and build snapshots privately
 for that run. The runner reports cache setup and access errors. Delete the
 cache directory between runs to start fresh or reclaim its space.
 
+`--workers` opts into a local experimental worker for the `elab` and
+`elab_fail` piles. It requires Linux and a C compiler available as `cc`.
+The runner builds the helper in a temporary directory. One server forks
+a child per worker invocation, and CTest's `-j` controls concurrency.
+The worker needs a CTest executable that passes the inherited transport
+descriptor to its tests. Worker setup or transport errors fail the run.
+
+Other piles and cases with init, before, or after hooks, custom Lean
+arguments, or a different Lean executable use the normal test command.
+Known cases that inspect process behavior, the executable path, or the
+module search path also use the normal command. Worker children run from
+the worker executable and include the stage library directory in their
+Lean search path. Eligible cases keep the existing per-test output and exit
+checks. Snapshot options can be used with workers. Use `--stock` when
+investigating differences in process or module search behavior.
+`--list` and `--stock` skip worker setup.
+
 The optional metrics JSON includes elapsed wall time, child user and system
 CPU time, peak child RSS in KiB, and the exit code. Wall time includes test
-discovery, driver compilation, batch preparation, snapshot setup, and cache
-validation. Child CPU time excludes cache validation performed by the runner.
+discovery, driver compilation, batch preparation, snapshot setup, cache
+validation, and worker setup. Child CPU time excludes cache validation performed by the runner.
