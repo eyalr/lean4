@@ -12,11 +12,13 @@ python3 tests/bench/lean_test.py "$stage" --suite server_interactive -R completi
 python3 tests/bench/lean_test.py "$stage" -j 4 --junit results/drivers.xml --metrics results/drivers.json
 python3 tests/bench/lean_test.py "$stage" -j 4 --stock --junit results/stock.xml --metrics results/stock.json
 python3 tests/bench/lean_test.py "$stage" --suite docparse --batch-docparse -j 4
+python3 tests/bench/lean_test.py "$stage" --suite elab --init-snapshot -j 4
 ```
 
 The default suite, `both`, selects the `docparse` and `server_interactive`
 piles. Use either pile name to select it individually or use `--suite all`
-for the full CTest suite. `-R` narrows the selection by CTest test name.
+for the full CTest suite. `--suite elab` selects the `elab`, `elab_bench`,
+`elab_fail`, and `async/elab` piles. `-R` narrows the selection by CTest test name.
 `--list` prints matching names and skips driver compilation.
 
 The runner calls `tests/bench/build_test_driver.sh` once for each needed driver
@@ -44,6 +46,12 @@ apply to the later CTest phase. They cannot stop preparation after an
 individual case fails. CTest per-case timings show the reporting phase.
 Use `--metrics` for end-to-end timings.
 
+`--init-snapshot` uses the stage's Lean to prepare an Init header snapshot
+in a private temporary directory when the CTest selection includes enabled
+elab cases. The standard elab scripts decide which inputs can reuse it,
+typically files without explicit imports. Existing CMake snapshot fixtures,
+`--stock`, and `--list` skip runner-managed setup.
+
 The optional metrics JSON includes elapsed wall time, child user and system
 CPU time, peak child RSS in KiB, and the exit code. Timing includes test
-discovery, driver compilation, and batch preparation.
+discovery, driver compilation, batch preparation, and snapshot setup.

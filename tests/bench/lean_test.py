@@ -18,12 +18,14 @@ DRIVERS = {
     "server_interactive": "LEAN_TEST_SERVER_DRIVER",
 }
 DOCPARSE_BATCH = "LEAN_TEST_DOCPARSE_BATCH"
+ELAB_SUITES = ("elab", "elab_bench", "elab_fail", "async/elab")
+INIT_SNAPSHOT = "LEAN_HEADER_SNAPSHOT_INIT"
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", type=Path, help="configured Lean stage build directory")
-    parser.add_argument("--suite", choices=(*DRIVERS, "both", "all"), default="both")
+    parser.add_argument("--suite", choices=(*DRIVERS, "both", "elab", "all"), default="both")
     parser.add_argument("-R", "--regex", help="CTest test-name regular expression")
     parser.add_argument("-j", "--jobs", type=int, help="number of parallel CTest jobs")
     parser.add_argument("--ctest", default="ctest", help="CTest executable")
@@ -33,6 +35,7 @@ def parse_args():
     parser.add_argument(
         "--batch-docparse", action="store_true", help="prepare docparse results in one Lean process"
     )
+    parser.add_argument("--init-snapshot", action="store_true", help="prepare an Init header snapshot for elab")
     parser.add_argument("--fail-fast", action="store_true", help="stop scheduling tests on first failure")
     parser.add_argument("--metrics", type=Path, help="write wall time, CPU time, and peak child RSS as JSON")
     args = parser.parse_args()
@@ -80,12 +83,43 @@ def build_docparse_batch(docparse, stage, directory, files, env):
     return output
 
 
+def cmake_manages_snapshots(stage, names):
+    if "build_lean_header_snapshots.sh" in names:
+        return True
+    cache = stage / "CMakeCache.txt"
+    if cache.is_file():
+        for line in cache.read_text().splitlines():
+            if line.startswith("LEAN_HEADER_SNAPSHOTS:"):
+                value = line.partition("=")[2].upper()
+                false_values = {"", "0", "OFF", "FALSE", "NO", "N", "IGNORE", "NOTFOUND"}
+                return value not in false_values and not value.endswith("-NOTFOUND")
+    return False
+
+
+def build_init_snapshot(tests, stage, directory, env):
+    lean = stage / "bin" / "lean"
+    if not lean.is_file() or not os.access(lean, os.X_OK):
+        raise ValueError(f"Lean executable unavailable: {lean}")
+    output = directory / "lean_header_init.snap"
+    subprocess.run(
+        ["bash", "-ec", "source ./util.sh; source ./build_lean_header_snapshots.sh --init-only"],
+        cwd=tests,
+        check=True,
+        env={**env, INIT_SNAPSHOT: str(output), "LEAN_HEADER_SNAPSHOT_BIN": str(lean), "LEAN_SYSROOT": str(stage)},
+    )
+    if not output.is_file():
+        raise ValueError("snapshot builder did not produce an Init header snapshot")
+    return output
+
+
 def run(args):
     stage = args.stage.resolve()
     if not (stage / "CTestTestfile.cmake").is_file():
         raise ValueError(f"missing CTestTestfile.cmake in {stage}")
     ctest = [args.ctest, "--test-dir", str(stage)]
     suites = tuple(DRIVERS) if args.suite in ("both", "all") else (args.suite,)
+    if args.suite == "elab":
+        suites = ELAB_SUITES
     suite_regex = "^(" + "|".join(suites) + ")/"
     search = args.regex if args.regex is not None else (suite_regex if args.suite != "all" else None)
     intersect = args.suite != "all" and args.regex is not None
@@ -95,7 +129,8 @@ def run(args):
         discover.extend(("-R", search))
     listing = subprocess.run(discover, check=True, stdout=subprocess.PIPE, text=True)
     discovered = json.loads(listing.stdout)["tests"]
-    names = [test["name"] for test in discovered]
+    discovered_names = [test["name"] for test in discovered]
+    names = discovered_names
     if intersect:
         names = [name for name in names if any(belongs_to(name, suite) for suite in suites)]
 
@@ -129,13 +164,21 @@ def run(args):
     tests = builder.parent.parent
     batch_requested = args.batch_docparse and not args.stock
     batch_files = []
-    if batch_requested:
+    local_snapshot = False
+    if batch_requested or (args.init_snapshot and not args.stock):
         disabled = {
             test["name"]
             for test in discovered
             if any(p["name"] == "DISABLED" and p["value"] for p in test.get("properties", []))
         }
-        batch_files = docparse_batch_files(tests / "docparse", names, disabled)
+        if batch_requested:
+            batch_files = docparse_batch_files(tests / "docparse", names, disabled)
+        if args.init_snapshot and not args.stock:
+            elab_selected = any(
+                name not in disabled and any(belongs_to(name, suite) for suite in ELAB_SUITES)
+                for name in names
+            )
+            local_snapshot = elab_selected and not cmake_manages_snapshots(stage, discovered_names)
     needed = []
     for suite, variable in DRIVERS.items():
         env.pop(variable, None)
@@ -143,7 +186,7 @@ def run(args):
             continue
         if not args.stock and any(belongs_to(name, suite) for name in names):
             needed.append((suite, variable))
-    if not needed and not intersect and not batch_files:
+    if not needed and not intersect and not batch_files and not local_snapshot:
         return subprocess.run(command, env=env).returncode
 
     with tempfile.TemporaryDirectory(prefix="lean-test-") as directory_name:
@@ -161,6 +204,8 @@ def run(args):
         if batch_files:
             output = build_docparse_batch(tests / "docparse", stage, directory, batch_files, env)
             env[DOCPARSE_BATCH] = str(output)
+        if local_snapshot:
+            env[INIT_SNAPSHOT] = str(build_init_snapshot(tests, stage, directory, env))
         return subprocess.run(command, env=env).returncode
 
 
