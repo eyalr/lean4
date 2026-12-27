@@ -7,7 +7,7 @@ lean_command=(lean)
 case "$1" in
   11389.lean|2137.lean|closedStdio.lean|docstringRewrites.lean|emptyEnvVar.lean|findOLeanCache.lean|\
   getenv_name_with_equals.lean|importStructure.lean|interpreterCacheThreadExit.lean|issue16267.lean|\
-  Process.lean|ProcessSpawn*.lean|process_kill.lean|processOutput.lean)
+  printAxiomsModule.lean|Process.lean|ProcessSpawn*.lean|process_kill.lean|processOutput.lean)
     worker_client= ;;
 esac
 if [[ -n "$worker_client" && "$worker_fd" =~ ^[0-9]+$ && -n "$worker_lean" &&
